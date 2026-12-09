@@ -1,62 +1,120 @@
+/**
+ * @file    qspi_h750.c
+ * @brief   Register-level QUADSPI driver for Puya PY25Q64HA on STM32H750.
+ */
+
 #include "qspi_h750.h"
 
-/* PY25Q64HA commands */
-#define CMD_RDSR             0x05U
-#define CMD_WREN             0x06U
-#define CMD_RDCR             0x15U
-#define CMD_SE_4K            0x20U
-#define CMD_WRSR1            0x31U
-#define CMD_QPP              0x32U
-#define CMD_RDSR1            0x35U
-#define CMD_RUID             0x4BU
-#define CMD_BE_32K           0x52U
-#define CMD_RDSFDP           0x5AU
-#define CMD_RSTEN            0x66U
-#define CMD_REMS             0x90U
-#define CMD_RST              0x99U
-#define CMD_RDID             0x9FU
-#define CMD_CE               0xC7U
-#define CMD_BE_64K           0xD8U
-#define CMD_4READ            0xEBU
-#define CMD_RELEASE_ENH_QPI  0xFFU
+/* ============================================================================
+ * PY25Q64HA command opcodes
+ * ========================================================================== */
+#define CMD_RDSR                0x05U
+#define CMD_WREN                0x06U
+#define CMD_RDCR                0x15U
+#define CMD_SE_4K               0x20U
+#define CMD_WRSR1               0x31U
+#define CMD_QPP                 0x32U
+#define CMD_RDSR1               0x35U
+#define CMD_RUID                0x4BU
+#define CMD_BE_32K              0x52U
+#define CMD_RDSFDP              0x5AU
+#define CMD_RSTEN               0x66U
+#define CMD_REMS                0x90U
+#define CMD_RST                 0x99U
+#define CMD_RDID                0x9FU
+#define CMD_CE                  0xC7U
+#define CMD_BE_64K              0xD8U
+#define CMD_4READ               0xEBU
+#define CMD_DTR_4READ           0xEDU
+#define CMD_RELEASE_ENH_QPI     0xFFU
 
-/* Status register bits */
-#define SR1_WIP              (1U << 0)
-#define SR1_WEL              (1U << 1)
-#define SR2_QE               (1U << 1)
-#define SR2_EP_FAIL          (1U << 2)
-#define CR_DC                (1U << 1)
+/* ============================================================================
+ * Register bits, protocol constants and SFDP offsets
+ * ========================================================================== */
+#define SR1_WIP                 (1U << 0)
+#define SR1_WEL                 (1U << 1)
+#define SR2_QE                  (1U << 1)
+#define SR2_EP_FAIL             (1U << 2)
+#define CR_DC                   (1U << 1)
+#define CR_WPS                  (1U << 2)
+#define CR_DRV_Pos              5U
+#define CR_DRV_Msk              0x03U
 
-/* QUADSPI_CCR fields */
-#define CCR_MODE_NONE        0x0U
-#define CCR_MODE_1LINE       0x1U
-#define CCR_MODE_2LINES      0x2U
-#define CCR_MODE_4LINES      0x3U
+/* Alternate-byte (M7-0) values for 0xEB / 0xED */
+#define ALT_BYTE_NORMAL         0xFFUL  /* M[5:4] = 11: normal mode (no SIOO) */
+#define ALT_BYTE_SIOO           0xA0UL  /* M[5:4] = 10: Continuous Read (SIOO) */
+#define EXIT_SIOO_ADDR_8B       0x000000FFUL
 
-#define CCR_ADSIZE_8B        0x0U
-#define CCR_ADSIZE_16B       0x1U
-#define CCR_ADSIZE_24B       0x2U
-#define CCR_ADSIZE_32B       0x3U
+/* Dummy cycle counts per PY25Q64HA datasheet (CR.DC = 0 vs CR.DC = 1) */
+#define DCYC_SDR_4READ_DC0      4U      /* 4 dummy + 2 alt = 6 total (<= 104 MHz) */
+#define DCYC_SDR_4READ_DC1      8U      /* 8 dummy + 2 alt = 10 total (<= 133 MHz) */
+#define DCYC_DDR_4READ_DC0      7U      /* 7 dummy + 1 alt = 8 total (<= 80 MHz) */
+#define DCYC_DDR_4READ_DC1      9U      /* 9 dummy + 1 alt = 10 total (<= 80 MHz) */
+#define DCYC_RUID               8U
+#define DCYC_SFDP               8U
 
-#define CCR_ABSIZE_8B        0x0U
+/* SFDP (JESD216) layout constants */
+#define SFDP_SIGNATURE          0x50444653UL    /* "SFDP" LE */
+#define SFDP_HDR_BYTES          16U
+#define SFDP_JEDEC_TBL_BYTES    36U
+#define SFDP_JEDEC_PARAM_ID     0x00U
+#define SFDP_MIN_JEDEC_DWORDS   9U
+#define SFDP_DWORD1_4K_MASK     0x03U
+#define SFDP_DWORD1_4K_4KB      0x01U
+#define SFDP_DWORD1_DTR_BIT     (1U << 3)
+#define SFDP_DWORD1_122_BIT     (1U << 4)
+#define SFDP_DWORD1_144_BIT     (1U << 5)
+#define SFDP_DWORD1_114_BIT     (1U << 6)
+#define SFDP_DWORD2_MSB_MASK    0x80000000UL
+#define SFDP_DWORD5_444_BIT     (1U << 4)
 
-#define CCR_FMODE_IWRITE     0x0U
-#define CCR_FMODE_IREAD      0x1U
-#define CCR_FMODE_MMAP       0x3U
+/* GPIO configuration constants */
+#define GPIO_MODER_AF           2UL
+#define GPIO_OSPEEDR_VHIGH      3UL
+#define GPIO_PUPDR_NONE         0UL
+#define GPIO_PUPDR_PU           1UL
+#define GPIO_AF9_QUADSPI        9U
+#define GPIO_AF10_QUADSPI       10U
+
+/* QUADSPI_CCR field values */
+#define CCR_MODE_NONE           0x0U
+#define CCR_MODE_1LINE          0x1U
+#define CCR_MODE_2LINES         0x2U
+#define CCR_MODE_4LINES         0x3U
+
+#define CCR_ADSIZE_8B           0x0U
+#define CCR_ADSIZE_16B          0x1U
+#define CCR_ADSIZE_24B          0x2U
+#define CCR_ADSIZE_32B          0x3U
+
+#define CCR_ABSIZE_8B           0x0U
+
+#define CCR_FMODE_IWRITE        0x0U
+#define CCR_FMODE_IREAD         0x1U
+#define CCR_FMODE_MMAP          0x3U
 
 /* Timeouts per PY25Q64HA datasheet (with margin) */
-#define QSPI_TIMEOUT_LOOPS   1000000UL
-#define TIMEOUT_WRSR_MS      30UL     /* tW max = 12 ms */
-#define TIMEOUT_PP_MS        20UL     /* tPP max = 2.4 ms */
-#define TIMEOUT_SE_4K_MS     500UL    /* tSE max = 150 ms */
-#define TIMEOUT_BE_32K_MS    1500UL   /* tBE1 max = 600 ms */
-#define TIMEOUT_BE_64K_MS    2500UL   /* tBE2 max = 1000 ms */
-#define TIMEOUT_CE_MS        50000UL  /* tCE max = 40000 ms */
+#define QSPI_TIMEOUT_LOOPS      1000000UL
+#define RESET_READY_DELAY_US    50UL    /* tREADY max = 30 us */
+#define POLL_STEP_US            50UL
+#define POLLS_PER_MS            (1000UL / POLL_STEP_US)
+#define TIMEOUT_WRSR_MS         30UL    /* tW max = 12 ms */
+#define TIMEOUT_PP_MS           20UL    /* tPP max = 2.4 ms */
+#define TIMEOUT_SE_4K_MS        500UL   /* tSE max = 150 ms */
+#define TIMEOUT_BE_32K_MS       1500UL  /* tBE1 max = 600 ms */
+#define TIMEOUT_BE_64K_MS       2500UL  /* tBE2 max = 1000 ms */
+#define TIMEOUT_CE_MS           50000UL /* tCE max = 40000 ms */
 
+/* ============================================================================
+ * Module state
+ * ========================================================================== */
 PY25Q_Info_t g_py25q_info;
-static uint8_t s_eb_dummy_cycles = 4U; /* 4 dummy + 2 alt (M7-0) = 6 cycles when CR.DC = 0 */
+static uint8_t s_sdr_dummy_cycles = DCYC_SDR_4READ_DC0;
+static uint8_t s_ddr_dummy_cycles = DCYC_DDR_4READ_DC0;
 
-/* ---- Helper functions ---- */
+/* ============================================================================
+ * Low-level helpers
+ * ========================================================================== */
 
 static void qspi_zero_mem(void *dst, uint32_t len)
 {
@@ -77,7 +135,6 @@ static uint32_t read_u32_le(const uint8_t *p)
 
 static void qspi_delay_us(uint32_t us)
 {
-    /* while (--n) loop on Cortex-M7 takes ~3..4 cycles (divisor 4 is used at 150 MHz) */
     const uint32_t loops_per_us = (PY25Q_CFG_CPU_HZ / 1000000UL) / 4UL;
     volatile uint32_t cnt = us * ((loops_per_us > 0UL) ? loops_per_us : 1UL);
     while (cnt > 0UL)
@@ -89,7 +146,8 @@ static void qspi_delay_us(uint32_t us)
 
 static bool qspi_is_mmap(void)
 {
-    return ((QUADSPI->CCR & QUADSPI_CCR_FMODE_Msk) == ((uint32_t)CCR_FMODE_MMAP << QUADSPI_CCR_FMODE_Pos));
+    return ((QUADSPI->CCR & QUADSPI_CCR_FMODE_Msk) ==
+            ((uint32_t)CCR_FMODE_MMAP << QUADSPI_CCR_FMODE_Pos));
 }
 
 static void qspi_gpio_config_pin(GPIO_TypeDef *port, uint32_t pin, uint32_t af, uint32_t pull)
@@ -98,9 +156,9 @@ static void qspi_gpio_config_pin(GPIO_TypeDef *port, uint32_t pin, uint32_t af, 
     const uint32_t afr_idx   = pin >> 3U;
     const uint32_t afr_shift = (pin & 0x7U) * 4U;
 
-    port->MODER        = (port->MODER & ~(0x3UL << shift2)) | (0x2UL << shift2);
+    port->MODER        = (port->MODER & ~(0x3UL << shift2)) | (GPIO_MODER_AF << shift2);
     port->OTYPER      &= ~(1UL << pin);
-    port->OSPEEDR      = (port->OSPEEDR & ~(0x3UL << shift2)) | (0x3UL << shift2);
+    port->OSPEEDR      = (port->OSPEEDR & ~(0x3UL << shift2)) | (GPIO_OSPEEDR_VHIGH << shift2);
     port->PUPDR        = (port->PUPDR & ~(0x3UL << shift2)) | ((pull & 0x3UL) << shift2);
     port->AFR[afr_idx] = (port->AFR[afr_idx] & ~(0xFUL << afr_shift)) | ((af & 0xFUL) << afr_shift);
 }
@@ -110,12 +168,12 @@ static void qspi_gpio_init(void)
     RCC->AHB4ENR |= RCC_AHB4ENR_GPIOBEN | RCC_AHB4ENR_GPIODEN | RCC_AHB4ENR_GPIOEEN;
     (void)RCC->AHB4ENR;
 
-    qspi_gpio_config_pin(GPIOD, 11U,  9U, 0U); /* PD11 -> QUADSPI_BK1_IO0 (AF9)  */
-    qspi_gpio_config_pin(GPIOD, 12U,  9U, 0U); /* PD12 -> QUADSPI_BK1_IO1 (AF9)  */
-    qspi_gpio_config_pin(GPIOE,  2U,  9U, 0U); /* PE2  -> QUADSPI_BK1_IO2 (AF9)  */
-    qspi_gpio_config_pin(GPIOD, 13U,  9U, 0U); /* PD13 -> QUADSPI_BK1_IO3 (AF9)  */
-    qspi_gpio_config_pin(GPIOB,  2U,  9U, 0U); /* PB2  -> QUADSPI_CLK     (AF9)  */
-    qspi_gpio_config_pin(GPIOB,  6U, 10U, 1U); /* PB6  -> QUADSPI_BK1_NCS (AF10) + PU */
+    qspi_gpio_config_pin(GPIOD, 11U, GPIO_AF9_QUADSPI,  GPIO_PUPDR_NONE); /* BK1_IO0 */
+    qspi_gpio_config_pin(GPIOD, 12U, GPIO_AF9_QUADSPI,  GPIO_PUPDR_NONE); /* BK1_IO1 */
+    qspi_gpio_config_pin(GPIOE,  2U, GPIO_AF9_QUADSPI,  GPIO_PUPDR_NONE); /* BK1_IO2 */
+    qspi_gpio_config_pin(GPIOD, 13U, GPIO_AF9_QUADSPI,  GPIO_PUPDR_NONE); /* BK1_IO3 */
+    qspi_gpio_config_pin(GPIOB,  2U, GPIO_AF9_QUADSPI,  GPIO_PUPDR_NONE); /* CLK     */
+    qspi_gpio_config_pin(GPIOB,  6U, GPIO_AF10_QUADSPI, GPIO_PUPDR_PU);   /* BK1_NCS */
 }
 
 static PY25Q_Status_t qspi_wait_not_busy(void)
@@ -145,6 +203,7 @@ static PY25Q_Status_t qspi_wait_tc(void)
     if ((QUADSPI->SR & QUADSPI_SR_TEF) != 0U)
     {
         QUADSPI->FCR = QUADSPI_FCR_CTEF | QUADSPI_FCR_CTCF;
+        (void)qspi_wait_not_busy();
         return PY25Q_ERR_BUS;
     }
 
@@ -176,7 +235,8 @@ static PY25Q_Status_t qspi_cmd_nodata(uint8_t cmd, uint8_t imode)
     return qspi_wait_tc();
 }
 
-static PY25Q_Status_t qspi_cmd_addr_nodata(uint8_t cmd, uint8_t imode, uint8_t admode, uint32_t addr, uint8_t adsize)
+static PY25Q_Status_t qspi_cmd_addr_nodata(uint8_t cmd, uint8_t imode, uint8_t admode,
+                                           uint32_t addr, uint8_t adsize)
 {
     if (qspi_is_mmap())
     {
@@ -203,7 +263,8 @@ static PY25Q_Status_t qspi_cmd_addr_nodata(uint8_t cmd, uint8_t imode, uint8_t a
     return qspi_wait_tc();
 }
 
-static PY25Q_Status_t qspi_cmd_read_ex(uint8_t cmd,
+static PY25Q_Status_t qspi_cmd_read_ex(uint32_t ccr_extra_flags,
+                                       uint8_t cmd,
                                        uint8_t imode,
                                        uint8_t admode,
                                        uint32_t addr,
@@ -239,14 +300,15 @@ static PY25Q_Status_t qspi_cmd_read_ex(uint8_t cmd,
         QUADSPI->ABR = alt_bytes;
     }
 
-    QUADSPI->CCR = ((uint32_t)CCR_FMODE_IREAD << QUADSPI_CCR_FMODE_Pos)  |
-                   ((uint32_t)dmode           << QUADSPI_CCR_DMODE_Pos)  |
-                   ((uint32_t)(dcyc & 0x1FU)  << QUADSPI_CCR_DCYC_Pos)   |
-                   ((uint32_t)absize          << QUADSPI_CCR_ABSIZE_Pos) |
-                   ((uint32_t)abmode          << QUADSPI_CCR_ABMODE_Pos) |
-                   ((uint32_t)adsize          << QUADSPI_CCR_ADSIZE_Pos) |
-                   ((uint32_t)admode          << QUADSPI_CCR_ADMODE_Pos) |
-                   ((uint32_t)imode           << QUADSPI_CCR_IMODE_Pos)  |
+    QUADSPI->CCR = ccr_extra_flags                                         |
+                   ((uint32_t)CCR_FMODE_IREAD << QUADSPI_CCR_FMODE_Pos)    |
+                   ((uint32_t)dmode           << QUADSPI_CCR_DMODE_Pos)    |
+                   ((uint32_t)(dcyc & 0x1FU)  << QUADSPI_CCR_DCYC_Pos)     |
+                   ((uint32_t)absize          << QUADSPI_CCR_ABSIZE_Pos)   |
+                   ((uint32_t)abmode          << QUADSPI_CCR_ABMODE_Pos)   |
+                   ((uint32_t)adsize          << QUADSPI_CCR_ADSIZE_Pos)   |
+                   ((uint32_t)admode          << QUADSPI_CCR_ADMODE_Pos)   |
+                   ((uint32_t)imode           << QUADSPI_CCR_IMODE_Pos)    |
                    ((uint32_t)cmd             << QUADSPI_CCR_INSTRUCTION_Pos);
 
     if (admode != CCR_MODE_NONE)
@@ -264,13 +326,13 @@ static PY25Q_Status_t qspi_cmd_read_ex(uint8_t cmd,
         if ((sr & QUADSPI_SR_TEF) != 0U)
         {
             QUADSPI->FCR = QUADSPI_FCR_CTEF | QUADSPI_FCR_CTCF;
+            (void)qspi_wait_not_busy();
             return PY25Q_ERR_BUS;
         }
 
         const uint32_t flevel = (sr & QUADSPI_SR_FLEVEL_Msk) >> QUADSPI_SR_FLEVEL_Pos;
         if ((flevel >= 4U) && ((len - idx) >= 4U))
         {
-            /* 32-bit word read from FIFO (little-endian packed) */
             const uint32_t w = QUADSPI->DR;
             buf[idx++] = (uint8_t)(w);
             buf[idx++] = (uint8_t)(w >> 8);
@@ -343,10 +405,11 @@ static PY25Q_Status_t qspi_cmd_write(uint8_t cmd,
         if ((sr & QUADSPI_SR_TEF) != 0U)
         {
             QUADSPI->FCR = QUADSPI_FCR_CTEF | QUADSPI_FCR_CTCF;
+            (void)qspi_wait_not_busy();
             return PY25Q_ERR_BUS;
         }
 
-        /* With FTHRES=0, FTF=1 indicates >= 1 free byte in FIFO */
+        /* With FTHRES = 0, FTF = 1 indicates >= 1 free byte in FIFO */
         if ((sr & QUADSPI_SR_FTF) != 0U)
         {
             *(__IO uint8_t *)&QUADSPI->DR = buf[idx++];
@@ -361,6 +424,38 @@ static PY25Q_Status_t qspi_cmd_write(uint8_t cmd,
     }
 
     return qspi_wait_tc();
+}
+
+static uint32_t qspi_build_quad_io_ccr(uint32_t fmode, PY25Q_ReadMode_t mode, bool sioo)
+{
+    const bool    is_ddr = (mode == PY25Q_READ_DDR);
+    const uint8_t cmd    = is_ddr ? CMD_DTR_4READ : CMD_4READ;
+    const uint8_t dcyc   = is_ddr ? s_ddr_dummy_cycles : s_sdr_dummy_cycles;
+
+    uint32_t ccr = ((uint32_t)fmode            << QUADSPI_CCR_FMODE_Pos)  |
+                   ((uint32_t)CCR_MODE_4LINES  << QUADSPI_CCR_DMODE_Pos)  |
+                   ((uint32_t)dcyc             << QUADSPI_CCR_DCYC_Pos)   |
+                   ((uint32_t)CCR_ABSIZE_8B    << QUADSPI_CCR_ABSIZE_Pos) |
+                   ((uint32_t)CCR_MODE_4LINES  << QUADSPI_CCR_ABMODE_Pos) |
+                   ((uint32_t)CCR_ADSIZE_24B   << QUADSPI_CCR_ADSIZE_Pos) |
+                   ((uint32_t)CCR_MODE_4LINES  << QUADSPI_CCR_ADMODE_Pos) |
+                   ((uint32_t)CCR_MODE_1LINE   << QUADSPI_CCR_IMODE_Pos)  |
+                   ((uint32_t)cmd              << QUADSPI_CCR_INSTRUCTION_Pos);
+
+    if (is_ddr)
+    {
+        ccr |= QUADSPI_CCR_DDRM;
+#if (PY25Q_CFG_DDR_DHHC != 0U)
+        ccr |= QUADSPI_CCR_DHHC;
+#endif
+    }
+
+    if (sioo)
+    {
+        ccr |= QUADSPI_CCR_SIOO;
+    }
+
+    return ccr;
 }
 
 static PY25Q_Status_t py25q_write_enable(void)
@@ -384,7 +479,7 @@ static PY25Q_Status_t py25q_write_enable(void)
 static PY25Q_Status_t py25q_wait_ready(uint32_t timeout_ms, bool check_ep_fail)
 {
     uint8_t sr1 = 0U;
-    const uint32_t polls = timeout_ms * 20UL; /* ~50 us step */
+    const uint32_t polls = timeout_ms * POLLS_PER_MS;
 
     for (uint32_t i = 0U; i < polls; i++)
     {
@@ -412,13 +507,15 @@ static PY25Q_Status_t py25q_wait_ready(uint32_t timeout_ms, bool check_ep_fail)
             return PY25Q_OK;
         }
 
-        qspi_delay_us(50UL);
+        qspi_delay_us(POLL_STEP_US);
     }
 
     return PY25Q_ERR_TIMEOUT;
 }
 
-/* ---- Public functions ---- */
+/* ============================================================================
+ * Public API
+ * ========================================================================== */
 
 PY25Q_Status_t PY25Q_Init(void)
 {
@@ -450,7 +547,7 @@ PY25Q_Status_t PY25Q_Init(void)
     uint32_t cr = ((uint32_t)(PY25Q_CFG_PRESCALER & 0xFFU) << QUADSPI_CR_PRESCALER_Pos) |
                   (0UL << QUADSPI_CR_FTHRES_Pos);
 
-#if (PY25Q_CFG_SAMPLE_SHIFT != 0U)
+#if (PY25Q_CFG_SDR_SAMPLE_SHIFT != 0U)
     cr |= QUADSPI_CR_SSHIFT;
 #endif
 
@@ -458,11 +555,12 @@ PY25Q_Status_t PY25Q_Init(void)
     QUADSPI->CR |= QUADSPI_CR_EN;
     __DSB();
 
-   /* 1. Exit QPI mode (if active) */
+    /* 1. Exit QPI (4-4-4) if previously active */
     (void)qspi_cmd_nodata(CMD_RELEASE_ENH_QPI, CCR_MODE_4LINES);
 
-    /* 2. Exit 2IO/4IO Continuous Read (SIOO): 16 clocks of 0xFFFF on IO0 (M4 = 1) */
-    (void)qspi_cmd_addr_nodata(CMD_RELEASE_ENH_QPI, CCR_MODE_1LINE, CCR_MODE_1LINE, 0xFF0000UL, CCR_ADSIZE_8B);
+    /* 2. Exit 2IO/4IO Continuous Read (SIOO): 16 clocks of 0xFF on IO0 (M4 = 1) */
+    (void)qspi_cmd_addr_nodata(CMD_RELEASE_ENH_QPI, CCR_MODE_1LINE, CCR_MODE_1LINE,
+                               EXIT_SIOO_ADDR_8B, CCR_ADSIZE_8B);
 
     /* 3. Software Reset (66h + 99h) */
     st = qspi_cmd_nodata(CMD_RSTEN, CCR_MODE_1LINE);
@@ -471,29 +569,35 @@ PY25Q_Status_t PY25Q_Init(void)
         return st;
     }
 
-    /* tREADY <= 30 us */
-    qspi_delay_us(50UL);
+    st = qspi_cmd_nodata(CMD_RST, CCR_MODE_1LINE);
+    if (st != PY25Q_OK)
+    {
+        return st;
+    }
 
-    s_eb_dummy_cycles = 4U;
+    qspi_delay_us(RESET_READY_DELAY_US);
+
+    s_sdr_dummy_cycles = DCYC_SDR_4READ_DC0;
+    s_ddr_dummy_cycles = DCYC_DDR_4READ_DC0;
 
     return PY25Q_OK;
 }
 
 PY25Q_Status_t PY25Q_ReadSR1(uint8_t *sr1)
 {
-    return qspi_cmd_read_ex(CMD_RDSR, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
+    return qspi_cmd_read_ex(0U, CMD_RDSR, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
                             CCR_MODE_NONE, 0U, 0U, 0U, CCR_MODE_1LINE, sr1, 1U);
 }
 
 PY25Q_Status_t PY25Q_ReadSR2(uint8_t *sr2)
 {
-    return qspi_cmd_read_ex(CMD_RDSR1, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
+    return qspi_cmd_read_ex(0U, CMD_RDSR1, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
                             CCR_MODE_NONE, 0U, 0U, 0U, CCR_MODE_1LINE, sr2, 1U);
 }
 
 PY25Q_Status_t PY25Q_ReadCR(uint8_t *cr)
 {
-    return qspi_cmd_read_ex(CMD_RDCR, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
+    return qspi_cmd_read_ex(0U, CMD_RDCR, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
                             CCR_MODE_NONE, 0U, 0U, 0U, CCR_MODE_1LINE, cr, 1U);
 }
 
@@ -518,7 +622,8 @@ PY25Q_Status_t PY25Q_EnsureQuad(void)
     }
 
     const uint8_t val = (uint8_t)(sr2 | SR2_QE);
-    st = qspi_cmd_write(CMD_WRSR1, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U, CCR_MODE_1LINE, &val, 1U);
+    st = qspi_cmd_write(CMD_WRSR1, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
+                        CCR_MODE_1LINE, &val, 1U);
     if (st != PY25Q_OK)
     {
         return st;
@@ -549,10 +654,10 @@ PY25Q_Status_t PY25Q_ReadInfo(PY25Q_Info_t *info)
     qspi_zero_mem(info, (uint32_t)sizeof(*info));
 
     PY25Q_Status_t st;
-    uint8_t buf[36];
+    uint8_t buf[SFDP_JEDEC_TBL_BYTES];
 
     /* 1. JEDEC ID (9Fh) */
-    st = qspi_cmd_read_ex(CMD_RDID, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
+    st = qspi_cmd_read_ex(0U, CMD_RDID, CCR_MODE_1LINE, CCR_MODE_NONE, 0U, 0U,
                           CCR_MODE_NONE, 0U, 0U, 0U, CCR_MODE_1LINE, buf, 3U);
     if (st != PY25Q_OK) { return st; }
     info->jedec_mfg    = buf[0];
@@ -560,14 +665,14 @@ PY25Q_Status_t PY25Q_ReadInfo(PY25Q_Info_t *info)
     info->jedec_cap_id = buf[2];
 
     /* 2. REMS (90h) */
-    st = qspi_cmd_read_ex(CMD_REMS, CCR_MODE_1LINE, CCR_MODE_1LINE, 0x000000UL, CCR_ADSIZE_24B,
+    st = qspi_cmd_read_ex(0U, CMD_REMS, CCR_MODE_1LINE, CCR_MODE_1LINE, 0x000000UL, CCR_ADSIZE_24B,
                           CCR_MODE_NONE, 0U, 0U, 0U, CCR_MODE_1LINE, buf, 2U);
     if (st != PY25Q_OK) { return st; }
     info->dev_id = buf[1];
 
     /* 3. Unique ID (4Bh): 24 cycles (AR) + 8 dummy = 32 cycles -> 16 bytes */
-    st = qspi_cmd_read_ex(CMD_RUID, CCR_MODE_1LINE, CCR_MODE_1LINE, 0x000000UL, CCR_ADSIZE_24B,
-                          CCR_MODE_NONE, 0U, 0U, 8U, CCR_MODE_1LINE, info->unique_id, 16U);
+    st = qspi_cmd_read_ex(0U, CMD_RUID, CCR_MODE_1LINE, CCR_MODE_1LINE, 0x000000UL, CCR_ADSIZE_24B,
+                          CCR_MODE_NONE, 0U, 0U, DCYC_RUID, CCR_MODE_1LINE, info->unique_id, 16U);
     if (st != PY25Q_OK) { return st; }
 
     /* 4. Status and configuration registers */
@@ -582,10 +687,11 @@ PY25Q_Status_t PY25Q_ReadInfo(PY25Q_Info_t *info)
 
     info->qe_enabled    = ((info->sr2 & SR2_QE) != 0U);
     info->dc_high_speed = ((info->cr  & CR_DC)  != 0U);
-    info->wps_enabled   = ((info->cr  & (1U << 2)) != 0U);
-    info->drv_strength  = (uint8_t)((info->cr >> 5) & 0x03U);
+    info->wps_enabled   = ((info->cr  & CR_WPS) != 0U);
+    info->drv_strength  = (uint8_t)((info->cr >> CR_DRV_Pos) & CR_DRV_Msk);
 
-    s_eb_dummy_cycles = info->dc_high_speed ? 8U : 4U;
+    s_sdr_dummy_cycles = info->dc_high_speed ? DCYC_SDR_4READ_DC1 : DCYC_SDR_4READ_DC0;
+    s_ddr_dummy_cycles = info->dc_high_speed ? DCYC_DDR_4READ_DC1 : DCYC_DDR_4READ_DC0;
 
     info->page_size_bytes = PY25Q64HA_PAGE_SIZE;
     if ((info->jedec_cap_id >= 10U) && (info->jedec_cap_id <= 31U))
@@ -594,11 +700,11 @@ PY25Q_Status_t PY25Q_ReadInfo(PY25Q_Info_t *info)
     }
 
     /* 5. SFDP (5Ah) */
-    st = qspi_cmd_read_ex(CMD_RDSFDP, CCR_MODE_1LINE, CCR_MODE_1LINE, 0x000000UL, CCR_ADSIZE_24B,
-                          CCR_MODE_NONE, 0U, 0U, 8U, CCR_MODE_1LINE, buf, 16U);
+    st = qspi_cmd_read_ex(0U, CMD_RDSFDP, CCR_MODE_1LINE, CCR_MODE_1LINE, 0x000000UL, CCR_ADSIZE_24B,
+                          CCR_MODE_NONE, 0U, 0U, DCYC_SFDP, CCR_MODE_1LINE, buf, SFDP_HDR_BYTES);
     if (st != PY25Q_OK) { return st; }
 
-    if (read_u32_le(&buf[0]) == 0x50444653UL)
+    if (read_u32_le(&buf[0]) == SFDP_SIGNATURE)
     {
         info->sfdp_valid = true;
         info->sfdp_minor = buf[4];
@@ -609,27 +715,28 @@ PY25Q_Status_t PY25Q_ReadInfo(PY25Q_Info_t *info)
                                       ((uint32_t)buf[13] << 8)  |
                                       ((uint32_t)buf[14] << 16);
 
-        if ((buf[8] == 0x00U) && (jedec_dwords >= 9U))
+        if ((buf[8] == SFDP_JEDEC_PARAM_ID) && (jedec_dwords >= SFDP_MIN_JEDEC_DWORDS))
         {
-            st = qspi_cmd_read_ex(CMD_RDSFDP, CCR_MODE_1LINE, CCR_MODE_1LINE, jedec_ptp, CCR_ADSIZE_24B,
-                                  CCR_MODE_NONE, 0U, 0U, 8U, CCR_MODE_1LINE, buf, 36U);
+            st = qspi_cmd_read_ex(0U, CMD_RDSFDP, CCR_MODE_1LINE, CCR_MODE_1LINE, jedec_ptp,
+                                  CCR_ADSIZE_24B, CCR_MODE_NONE, 0U, 0U, DCYC_SFDP,
+                                  CCR_MODE_1LINE, buf, SFDP_JEDEC_TBL_BYTES);
             if (st != PY25Q_OK) { return st; }
 
-            info->sup_4k_erase    = ((buf[0] & 0x03U) == 0x01U);
+            info->sup_4k_erase    = ((buf[0] & SFDP_DWORD1_4K_MASK) == SFDP_DWORD1_4K_4KB);
             info->erase_4k_opcode = buf[1];
-            info->sup_dtr         = ((buf[2] & (1U << 3)) != 0U);
-            info->sup_1_2_2       = ((buf[2] & (1U << 4)) != 0U);
-            info->sup_1_4_4       = ((buf[2] & (1U << 5)) != 0U);
-            info->sup_1_1_4       = ((buf[2] & (1U << 6)) != 0U);
+            info->sup_dtr         = ((buf[2] & SFDP_DWORD1_DTR_BIT) != 0U);
+            info->sup_1_2_2       = ((buf[2] & SFDP_DWORD1_122_BIT) != 0U);
+            info->sup_1_4_4       = ((buf[2] & SFDP_DWORD1_144_BIT) != 0U);
+            info->sup_1_1_4       = ((buf[2] & SFDP_DWORD1_114_BIT) != 0U);
 
             const uint32_t density = read_u32_le(&buf[4]);
-            if ((density & 0x80000000UL) == 0U)
+            if ((density & SFDP_DWORD2_MSB_MASK) == 0U)
             {
                 info->capacity_bytes = (density >> 3) + 1U;
             }
 
             info->dummy_1_4_4 = (uint8_t)((buf[8] & 0x1FU) + ((buf[8] >> 5) & 0x07U));
-            info->sup_4_4_4   = ((buf[16] & (1U << 4)) != 0U);
+            info->sup_4_4_4   = ((buf[16] & SFDP_DWORD5_444_BIT) != 0U);
         }
     }
 
@@ -712,13 +819,12 @@ PY25Q_Status_t PY25Q_WritePage(uint32_t addr, const uint8_t *data, uint32_t len)
     }
     if (((addr & (PY25Q64HA_PAGE_SIZE - 1U)) + len) > PY25Q64HA_PAGE_SIZE)
     {
-        return PY25Q_ERR_PARAM; /* Prevent crossing 256-byte page boundary */
+        return PY25Q_ERR_PARAM;
     }
 
     PY25Q_Status_t st = py25q_write_enable();
     if (st != PY25Q_OK) { return st; }
 
-    /* 0x32 (QPP): 1-1-4 (1-line instruction, 1-line address, 4-line data) */
     st = qspi_cmd_write(CMD_QPP, CCR_MODE_1LINE, CCR_MODE_1LINE, addr, CCR_ADSIZE_24B,
                         CCR_MODE_4LINES, data, len);
     if (st != PY25Q_OK) { return st; }
@@ -757,7 +863,7 @@ PY25Q_Status_t PY25Q_Write(uint32_t addr, const uint8_t *data, uint32_t len)
     return PY25Q_OK;
 }
 
-PY25Q_Status_t PY25Q_Read(uint32_t addr, uint8_t *data, uint32_t len)
+PY25Q_Status_t PY25Q_ReadWithMode(uint32_t addr, uint8_t *data, uint32_t len, PY25Q_ReadMode_t mode)
 {
     if ((data == NULL) || (len == 0U))
     {
@@ -767,15 +873,51 @@ PY25Q_Status_t PY25Q_Read(uint32_t addr, uint8_t *data, uint32_t len)
     {
         return PY25Q_ERR_PARAM;
     }
+    if (qspi_is_mmap())
+    {
+        return PY25Q_ERR_MODE;
+    }
 
-    /* 0xEB (4READ): 1-4-4 SDR + 1 alt byte (0xFF -> M[5:4]=11) + DCYC (4 or 8) */
-    return qspi_cmd_read_ex(CMD_4READ,
-                            CCR_MODE_1LINE,
-                            CCR_MODE_4LINES, addr, CCR_ADSIZE_24B,
-                            CCR_MODE_4LINES, 0xFFUL, CCR_ABSIZE_8B,
-                            s_eb_dummy_cycles,
-                            CCR_MODE_4LINES,
-                            data, len);
+    PY25Q_Status_t st = qspi_wait_not_busy();
+    if (st != PY25Q_OK)
+    {
+        return st;
+    }
+
+    const bool     is_ddr   = (mode == PY25Q_READ_DDR);
+    const uint32_t saved_cr = QUADSPI->CR;
+
+    if (is_ddr)
+    {
+        /* RM0433: SSHIFT must be cleared when DDRM = 1 */
+        QUADSPI->CR = saved_cr & ~QUADSPI_CR_SSHIFT;
+    }
+
+    const uint32_t ccr_template = qspi_build_quad_io_ccr(CCR_FMODE_IREAD, mode, false);
+    const uint8_t  cmd          = is_ddr ? CMD_DTR_4READ : CMD_4READ;
+    const uint8_t  dcyc         = is_ddr ? s_ddr_dummy_cycles : s_sdr_dummy_cycles;
+    const uint32_t extra_flags  = ccr_template & (QUADSPI_CCR_DDRM | QUADSPI_CCR_DHHC);
+
+    st = qspi_cmd_read_ex(extra_flags,
+                          cmd,
+                          CCR_MODE_1LINE,
+                          CCR_MODE_4LINES, addr, CCR_ADSIZE_24B,
+                          CCR_MODE_4LINES, ALT_BYTE_NORMAL, CCR_ABSIZE_8B,
+                          dcyc,
+                          CCR_MODE_4LINES,
+                          data, len);
+
+    if (is_ddr)
+    {
+        QUADSPI->CR = saved_cr;
+    }
+
+    return st;
+}
+
+PY25Q_Status_t PY25Q_Read(uint32_t addr, uint8_t *data, uint32_t len)
+{
+    return PY25Q_ReadWithMode(addr, data, len, (PY25Q_ReadMode_t)PY25Q_CFG_READ_MODE);
 }
 
 PY25Q_Status_t PY25Q_EnableMemoryMapped(void)
@@ -791,6 +933,15 @@ PY25Q_Status_t PY25Q_EnableMemoryMapped(void)
         return st;
     }
 
+#if (PY25Q_CFG_READ_MODE == PY25Q_MODE_DDR)
+    /* RM0433: SSHIFT must be 0 in DDR mode */
+    QUADSPI->CR &= ~QUADSPI_CR_SSHIFT;
+#elif (PY25Q_CFG_SDR_SAMPLE_SHIFT != 0U)
+    QUADSPI->CR |= QUADSPI_CR_SSHIFT;
+#else
+    QUADSPI->CR &= ~QUADSPI_CR_SSHIFT;
+#endif
+
     QUADSPI->FCR = QUADSPI_FCR_CTCF | QUADSPI_FCR_CTEF | QUADSPI_FCR_CSMF | QUADSPI_FCR_CTOF;
 
 #if (PY25Q_CFG_MMAP_TIMEOUT > 0U)
@@ -800,19 +951,19 @@ PY25Q_Status_t PY25Q_EnableMemoryMapped(void)
     QUADSPI->CR  &= ~QUADSPI_CR_TCEN;
 #endif
 
-    /* 0xFF in ABR is recommended to prevent unintended entry into Continuous Read (M[5:4]=10) */
-    QUADSPI->ABR = 0xFFUL;
+#if (PY25Q_CFG_XIP_SIOO != 0U)
+    const bool sioo = true;
+    QUADSPI->ABR = ALT_BYTE_SIOO;
+#else
+    const bool sioo = false;
+    QUADSPI->ABR = ALT_BYTE_NORMAL;
+#endif
 
-    QUADSPI->CCR = ((uint32_t)CCR_FMODE_MMAP     << QUADSPI_CCR_FMODE_Pos)  |
-                   ((uint32_t)CCR_MODE_4LINES    << QUADSPI_CCR_DMODE_Pos)  |
-                   ((uint32_t)s_eb_dummy_cycles  << QUADSPI_CCR_DCYC_Pos)   |
-                   ((uint32_t)CCR_ABSIZE_8B      << QUADSPI_CCR_ABSIZE_Pos) |
-                   ((uint32_t)CCR_MODE_4LINES    << QUADSPI_CCR_ABMODE_Pos) |
-                   ((uint32_t)CCR_ADSIZE_24B     << QUADSPI_CCR_ADSIZE_Pos) |
-                   ((uint32_t)CCR_MODE_4LINES    << QUADSPI_CCR_ADMODE_Pos) |
-                   ((uint32_t)CCR_MODE_1LINE     << QUADSPI_CCR_IMODE_Pos)  |
-                   ((uint32_t)CMD_4READ          << QUADSPI_CCR_INSTRUCTION_Pos);
+    QUADSPI->CCR = qspi_build_quad_io_ccr(CCR_FMODE_MMAP,
+                                          (PY25Q_ReadMode_t)PY25Q_CFG_READ_MODE,
+                                          sioo);
     __DSB();
+    __ISB();
 
     return PY25Q_OK;
 }
@@ -838,48 +989,12 @@ PY25Q_Status_t PY25Q_DisableMemoryMapped(void)
     QUADSPI->FCR = QUADSPI_FCR_CTCF | QUADSPI_FCR_CTEF | QUADSPI_FCR_CSMF | QUADSPI_FCR_CTOF;
     QUADSPI->CR &= ~QUADSPI_CR_TCEN;
     QUADSPI->CCR = 0U;
-    __DSB();
 
-    return PY25Q_OK;
-}
-
-PY25Q_Status_t PY25Q_EnableMemoryMappedXIP(void)
-{
-    if (qspi_is_mmap())
-    {
-        return PY25Q_OK;
-    }
-
-    PY25Q_Status_t st = qspi_wait_not_busy();
-    if (st != PY25Q_OK)
-    {
-        return st;
-    }
-
-    QUADSPI->FCR = QUADSPI_FCR_CTCF | QUADSPI_FCR_CTEF | QUADSPI_FCR_CSMF | QUADSPI_FCR_CTOF;
-
-#if (PY25Q_CFG_MMAP_TIMEOUT > 0U)
-    QUADSPI->LPTR = (uint32_t)(PY25Q_CFG_MMAP_TIMEOUT & 0xFFFFU);
-    QUADSPI->CR  |= QUADSPI_CR_TCEN;
-#else
-    QUADSPI->CR  &= ~QUADSPI_CR_TCEN;
+#if (PY25Q_CFG_SDR_SAMPLE_SHIFT != 0U)
+    QUADSPI->CR |= QUADSPI_CR_SSHIFT;
 #endif
 
-    /* M[5:4] = (1, 0) -> 0xA0: enables Continuous Read (SIOO) on PY25Q64HA */
-    QUADSPI->ABR = 0xA0UL;
-
-    QUADSPI->CCR = QUADSPI_CCR_SIOO                                          |
-                   ((uint32_t)CCR_FMODE_MMAP     << QUADSPI_CCR_FMODE_Pos)   |
-                   ((uint32_t)CCR_MODE_4LINES    << QUADSPI_CCR_DMODE_Pos)   |
-                   ((uint32_t)s_eb_dummy_cycles  << QUADSPI_CCR_DCYC_Pos)    |
-                   ((uint32_t)CCR_ABSIZE_8B      << QUADSPI_CCR_ABSIZE_Pos)  |
-                   ((uint32_t)CCR_MODE_4LINES    << QUADSPI_CCR_ABMODE_Pos)  |
-                   ((uint32_t)CCR_ADSIZE_24B     << QUADSPI_CCR_ADSIZE_Pos)  |
-                   ((uint32_t)CCR_MODE_4LINES    << QUADSPI_CCR_ADMODE_Pos)  |
-                   ((uint32_t)CCR_MODE_1LINE     << QUADSPI_CCR_IMODE_Pos)   |
-                   ((uint32_t)CMD_4READ          << QUADSPI_CCR_INSTRUCTION_Pos);
     __DSB();
-    __ISB();
 
     return PY25Q_OK;
 }

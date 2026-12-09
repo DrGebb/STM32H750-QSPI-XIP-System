@@ -42,7 +42,8 @@ solution:
             clock: 4000000
             protocol: swd
           images:
-            - project-context: boot_h750.Release
+            - project-context: H750XIPv1.Debug
+              load: symbols
 
   # List of different build configurations.
   build-types:

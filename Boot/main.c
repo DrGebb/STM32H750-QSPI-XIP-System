@@ -152,28 +152,49 @@ void boot_run(void)
 
     boot_system_clock_150mhz();
 
-    if (PY25Q_Init() != PY25Q_OK)            { goto boot_fail; }
+    if (PY25Q_Init() != PY25Q_OK)                  { goto boot_fail; }
     if (PY25Q_ReadInfo(&g_py25q_info) != PY25Q_OK) { goto boot_fail; }
-    if (PY25Q_EnsureQuad() != PY25Q_OK)      { goto boot_fail; }
+    if (PY25Q_EnsureQuad() != PY25Q_OK)            { goto boot_fail; }
 
-    /* Read first 8 bytes of application vector table in Indirect mode prior to Memory-Mapped mode */
-    uint32_t vec[2] = { 0U, 0U };
-    if (PY25Q_Read(0x00000000UL, (uint8_t *)vec, sizeof(vec)) != PY25Q_OK)
+    /* Читаем первые 256 байт App в эталонном SDR и в выбранном режиме (PY25Q_CFG_READ_MODE = DDR/SDR) */
+    uint8_t sdr_hdr[256];
+    uint8_t cfg_hdr[256];
+
+    if (PY25Q_ReadWithMode(0x00000000UL, sdr_hdr, sizeof(sdr_hdr), PY25Q_READ_SDR) != PY25Q_OK)
     {
         goto boot_fail;
     }
 
-    if (!boot_app_vectors_valid(vec[0], vec[1]))
+    if (PY25Q_Read(0x00000000UL, cfg_hdr, sizeof(cfg_hdr)) != PY25Q_OK)
     {
         goto boot_fail;
     }
 
-    if (PY25Q_EnableMemoryMappedXIP() != PY25Q_OK)
+    for (uint32_t i = 0U; i < sizeof(sdr_hdr); i++)
+    {
+        if (sdr_hdr[i] != cfg_hdr[i])
+        {
+            goto boot_fail;
+        }
+    }
+
+    const uint32_t app_msp   = ((uint32_t)cfg_hdr[0])       | ((uint32_t)cfg_hdr[1] << 8) |
+                               ((uint32_t)cfg_hdr[2] << 16) | ((uint32_t)cfg_hdr[3] << 24);
+    const uint32_t app_reset = ((uint32_t)cfg_hdr[4])       | ((uint32_t)cfg_hdr[5] << 8) |
+                               ((uint32_t)cfg_hdr[6] << 16) | ((uint32_t)cfg_hdr[7] << 24);
+
+    if (!boot_app_vectors_valid(app_msp, app_reset))
     {
         goto boot_fail;
     }
 
-    boot_jump_to_xip_app(vec[0], vec[1]);
+    /* Включает Memory-Mapped строго по настройкам PY25Q_CFG_READ_MODE и PY25Q_CFG_XIP_SIOO из qspi_h750.h */
+    if (PY25Q_EnableMemoryMapped() != PY25Q_OK)
+    {
+        goto boot_fail;
+    }
+
+    boot_jump_to_xip_app(app_msp, app_reset);
 
 boot_fail:
     /* No valid application in external Flash or QSPI error */
